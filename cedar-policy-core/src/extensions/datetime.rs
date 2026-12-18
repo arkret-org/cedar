@@ -17,7 +17,7 @@
 //! This module contains the Cedar 'datetime' extension.
 use std::{fmt::Display, sync::Arc};
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
+use jiff::civil::{Date, DateTime as CivilDateTime, Time};
 use miette::Diagnostic;
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -138,7 +138,7 @@ where
 /// Cedar string
 fn datetime_from_str(arg: &Value) -> evaluator::Result<ExtensionOutputValue> {
     construct_from_str(arg, constants::DATETIME_CONSTRUCTOR_NAME.clone(), |s| {
-        parse_datetime(s).map(DateTime::from).map_err(|err| {
+        parse_datetime(s).map_err(|err| {
             extension_err(
                 err.to_string(),
                 &constants::DATETIME_CONSTRUCTOR_NAME,
@@ -348,13 +348,13 @@ impl From<DateTime> for RepresentableExtensionValue {
     }
 }
 
-impl From<NaiveDateTime> for DateTime {
-    fn from(value: NaiveDateTime) -> Self {
-        let delta = chrono::DateTime::from_naive_utc_and_offset(value, chrono::Utc)
-            - chrono::DateTime::UNIX_EPOCH;
-        Self {
-            epoch: delta.num_milliseconds(),
-        }
+impl From<CivilDateTime> for DateTime {
+    fn from(value: CivilDateTime) -> Self {
+        let delta = value.duration_since(jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0));
+        // CivilDateTime's supported calendar occupies far fewer than i64::MAX milliseconds.
+        #[expect(clippy::cast_possible_truncation, reason = "civil date range fits i64 milliseconds")]
+        let epoch = delta.as_millis() as i64;
+        Self { epoch }
     }
 }
 
@@ -558,7 +558,7 @@ impl Ord for UTCOffset {
     }
 }
 
-fn parse_datetime(s: &str) -> Result<NaiveDateTime, DateTimeParseError> {
+fn parse_datetime(s: &str) -> Result<DateTime, DateTimeParseError> {
     // Get date first
     let (date_str, [year, month, day]) = constants::DATE_PATTERN
         .captures(s)
@@ -573,12 +573,12 @@ fn parse_datetime(s: &str) -> Result<NaiveDateTime, DateTimeParseError> {
         reason = "`year`, `month`, and `day` should be all valid given the limit on the number of digits."
     )]
     let date = || {
-        NaiveDate::from_ymd_opt(
+        Date::new(
             year.parse().unwrap(),
             month.parse().unwrap(),
             day.parse().unwrap(),
         )
-        .ok_or_else(|| DateTimeParseError::InvalidDate(date_str.into()))
+        .map_err(|_| DateTimeParseError::InvalidDate(date_str.into()))
     };
 
     // A complete match; simply return
@@ -587,10 +587,7 @@ fn parse_datetime(s: &str) -> Result<NaiveDateTime, DateTimeParseError> {
             clippy::unwrap_used,
             reason = "`0`s should be all valid given the limit on the number of digits."
         )]
-        return Ok(NaiveDateTime::new(
-            date()?,
-            NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
-        ));
+        return Ok(DateTime::from(date()?.at(0, 0, 0, 0)));
     }
 
     // Get hour, minute, and second
@@ -605,7 +602,7 @@ fn parse_datetime(s: &str) -> Result<NaiveDateTime, DateTimeParseError> {
         clippy::unwrap_used,
         reason = "`h`, `m`, and `sec` should be all valid given the limit on the number of digits."
     )]
-    let (h, m, sec): (u32, u32, u32) =
+    let (h, m, sec): (i8, i8, i8) =
         (h.parse().unwrap(), m.parse().unwrap(), sec.parse().unwrap());
 
     // Get millisecond and offset
@@ -614,7 +611,7 @@ fn parse_datetime(s: &str) -> Result<NaiveDateTime, DateTimeParseError> {
     let captures = constants::MS_AND_OFFSET_PATTERN
         .captures(s)
         .ok_or(DateTimeParseError::InvalidMSOffsetPattern)?;
-    let ms: u32 = if captures.get(1).is_some() {
+    let ms: i32 = if captures.get(1).is_some() {
         #[expect(
             clippy::unwrap_used,
             reason = "should be valid given the limit on the number of digits."
@@ -625,11 +622,11 @@ fn parse_datetime(s: &str) -> Result<NaiveDateTime, DateTimeParseError> {
     };
 
     let date = date()?;
-    let time = NaiveTime::from_hms_milli_opt(h, m, sec, ms).ok_or_else(|| {
+    let time = Time::new(h, m, sec, ms * 1_000_000).map_err(|_| {
         #[expect(clippy::string_slice, reason = "match for HMS_PATTERN must start with ASCII character `T`. Slicing `[1..]` skips this character.")]
         DateTimeParseError::InvalidHMS(hms_str[1..].into())
     })?;
-    let offset: Result<TimeDelta, DateTimeParseError> = if captures.get(4).is_some() {
+    let offset: Result<i64, DateTimeParseError> = if captures.get(4).is_some() {
         let positive = &captures[5] == "+";
         #[expect(
             clippy::unwrap_used,
@@ -648,14 +645,16 @@ fn parse_datetime(s: &str) -> Result<NaiveDateTime, DateTimeParseError> {
                 clippy::unwrap_used,
                 reason = "should be valid because the limit on the values of offsets."
             )]
-            Ok(TimeDelta::new(-offset_in_secs, 0).unwrap())
+            Ok(-offset_in_secs)
         } else {
             Err(DateTimeParseError::InvalidOffset((offset_hour, offset_min)))
         }
     } else {
-        Ok(TimeDelta::default())
+        Ok(0)
     };
-    Ok(NaiveDateTime::new(date, time) + offset?)
+    let mut datetime = DateTime::from(date.to_datetime(time));
+    datetime.epoch += offset? * 1000;
+    Ok(datetime)
 }
 
 /// Construct the extension
@@ -759,7 +758,7 @@ pub fn extension() -> Extension {
 mod tests {
     use std::{str::FromStr, sync::Arc};
 
-    use chrono::NaiveDateTime;
+    use jiff::civil::DateTime as CivilDateTime;
     use cool_asserts::assert_matches;
     use nonempty::nonempty;
 
@@ -787,47 +786,47 @@ mod tests {
         let s = "2024-10-15";
         assert_eq!(
             parse_datetime(s).unwrap(),
-            NaiveDateTime::from_str("2024-10-15T00:00:00").unwrap()
+            DateTime::from(CivilDateTime::from_str("2024-10-15T00:00:00").unwrap())
         );
         let s = "2024-10-15T11:38:02Z";
         assert_eq!(
             parse_datetime(s).unwrap(),
-            NaiveDateTime::from_str("2024-10-15T11:38:02").unwrap()
+            DateTime::from(CivilDateTime::from_str("2024-10-15T11:38:02").unwrap())
         );
         let s = "2024-10-15T11:38:02.101Z";
         assert_eq!(
             parse_datetime(s).unwrap(),
-            NaiveDateTime::from_str("2024-10-15T11:38:02.101").unwrap()
+            DateTime::from(CivilDateTime::from_str("2024-10-15T11:38:02.101").unwrap())
         );
         let s = "2024-10-15T11:38:02.101+1134";
         assert_eq!(
             parse_datetime(s).unwrap(),
-            NaiveDateTime::from_str("2024-10-15T00:04:02.101").unwrap()
+            DateTime::from(CivilDateTime::from_str("2024-10-15T00:04:02.101").unwrap())
         );
         let s = "2024-10-15T11:38:02.101-1134";
         assert_eq!(
             parse_datetime(s).unwrap(),
-            NaiveDateTime::from_str("2024-10-15T23:12:02.101").unwrap()
+            DateTime::from(CivilDateTime::from_str("2024-10-15T23:12:02.101").unwrap())
         );
         let s = "2024-10-15T11:38:02+1134";
         assert_eq!(
             parse_datetime(s).unwrap(),
-            NaiveDateTime::from_str("2024-10-15T00:04:02").unwrap()
+            DateTime::from(CivilDateTime::from_str("2024-10-15T00:04:02").unwrap())
         );
         let s = "2024-10-15T11:38:02-1134";
         assert_eq!(
             parse_datetime(s).unwrap(),
-            NaiveDateTime::from_str("2024-10-15T23:12:02").unwrap()
+            DateTime::from(CivilDateTime::from_str("2024-10-15T23:12:02").unwrap())
         );
         let s = "2024-10-15T23:59:00+2359";
         assert_eq!(
             parse_datetime(s).unwrap(),
-            NaiveDateTime::from_str("2024-10-15T00:00:00").unwrap()
+            DateTime::from(CivilDateTime::from_str("2024-10-15T00:00:00").unwrap())
         );
         let s = "2024-10-15T00:00:00-2359";
         assert_eq!(
             parse_datetime(s).unwrap(),
-            NaiveDateTime::from_str("2024-10-15T23:59:00").unwrap()
+            DateTime::from(CivilDateTime::from_str("2024-10-15T23:59:00").unwrap())
         );
     }
 
